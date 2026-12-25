@@ -1,5 +1,7 @@
 #include "SkeletonData.h"
 #include <set>
+#include <algorithm>
+#include <stdexcept>
 
 namespace spine43 {
 
@@ -37,6 +39,8 @@ void writeVertices(Binary& binary, const std::vector<float>& vertices, bool weig
             verticesIdx += boneCount * 4;
         }
         writeVarint(binary, vertexCount, true);
+        // One count per vertex and one bone index per four influence values.
+        writeVarint(binary, vertexCount + (vertices.size() - vertexCount) / 4, true);
         verticesIdx = 0; 
         for (int i = 0; i < vertexCount; i++) {
             int boneCount = (int)vertices[verticesIdx++]; 
@@ -105,39 +109,6 @@ void writeSkin(Binary& binary, const Skin& skin, const SkeletonData& skeletonDat
                 }
             }
             writeVarint(binary, ikIndex, true);
-        }
-        writeVarint(binary, skin.transform.size(), true);
-        for (const std::string& transformName : skin.transform) {
-            int transformIndex = 0;
-            for (size_t i = 0; i < skeletonData.transformConstraints.size(); i++) {
-                if (skeletonData.transformConstraints[i].name && *skeletonData.transformConstraints[i].name == transformName) {
-                    transformIndex = i;
-                    break;
-                }
-            }
-            writeVarint(binary, transformIndex, true);
-        }
-        writeVarint(binary, skin.path.size(), true);
-        for (const std::string& pathName : skin.path) {
-            int pathIndex = 0;
-            for (size_t i = 0; i < skeletonData.pathConstraints.size(); i++) {
-                if (skeletonData.pathConstraints[i].name && *skeletonData.pathConstraints[i].name == pathName) {
-                    pathIndex = i;
-                    break;
-                }
-            }
-            writeVarint(binary, pathIndex, true);
-        }
-        writeVarint(binary, skin.physics.size(), true);
-        for (const std::string& physicsName : skin.physics) {
-            int physicsIndex = 0;
-            for (size_t i = 0; i < skeletonData.physicsConstraints.size(); i++) {
-                if (skeletonData.physicsConstraints[i].name && *skeletonData.physicsConstraints[i].name == physicsName) {
-                    physicsIndex = i;
-                    break;
-                }
-            }
-            writeVarint(binary, physicsIndex, true);
         }
         writeVarint(binary, skin.attachments.size(), true);
     }
@@ -245,6 +216,8 @@ void writeSkin(Binary& binary, const Skin& skin, const SkeletonData& skeletonDat
                     writeVertices(binary, mesh.vertices, (flags & 128) != 0);
                     writeFloatArray(binary, mesh.uvs);
                     writeShortArray(binary, mesh.triangles);
+                    writeVarint(binary, mesh.timelineSlots.size(), true);
+                    for (int slot : mesh.timelineSlots) writeVarint(binary, slot, true);
                     if (skeletonData.nonessential) {
                         writeVarint(binary, mesh.edges.size(), true);
                         writeShortArray(binary, mesh.edges);
@@ -606,7 +579,8 @@ void writeAnimation(Binary& binary, const Animation& animation, const SkeletonDa
             writeTimeline(binary, timeline, 1); 
         }
     }
-    writeVarint(binary, animation.attachments.size(), true); 
+    writeVarint(binary, 0, true); // Slider timelines
+    writeVarint(binary, animation.attachments.size(), true);
     for (const auto& [skinName, skinMap] : animation.attachments) {
         int skinIndex = 0;
         for (size_t i = 0; i < skeletonData.skins.size(); i++) {
@@ -684,6 +658,7 @@ void writeAnimation(Binary& binary, const Animation& animation, const SkeletonDa
             writeVarint(binary, offset, true);
         }
     }
+    writeVarint(binary, 0, true); // Draw order folder timelines
     writeVarint(binary, animation.events.size(), true);
     for (const auto& frame : animation.events) {
         writeFloat(binary, frame.time);
@@ -711,6 +686,14 @@ void writeAnimation(Binary& binary, const Animation& animation, const SkeletonDa
 }
 
 Binary writeBinaryData(SkeletonData& skeletonData) {
+    // 4.3 stores all constraints in one ordered list. Skin and animation
+    // references must use indices in that same list.
+    if (!skeletonData.transformConstraints.empty() || !skeletonData.pathConstraints.empty() ||
+        !skeletonData.physicsConstraints.empty())
+        throw std::runtime_error("Spine 4.3 binary output currently supports only IK constraints");
+    std::stable_sort(skeletonData.ikConstraints.begin(), skeletonData.ikConstraints.end(),
+        [](const auto& a, const auto& b) { return a.order < b.order; });
+
     Binary binary;
     
     writeInt(binary, skeletonData.hash & 0xffffffff); 
@@ -789,13 +772,15 @@ Binary writeBinaryData(SkeletonData& skeletonData) {
         writeFloat(binary, bone.scaleY);
         writeFloat(binary, bone.shearX);
         writeFloat(binary, bone.shearY);
+        writeByte(binary, bone.inherit);
         writeFloat(binary, bone.length);
-        writeVarint(binary, bone.inherit, true); 
         writeBoolean(binary, bone.skinRequired); 
         if (skeletonData.nonessential) {
             if (bone.color) writeColor(binary, bone.color.value());
             else writeColor(binary, Color{0x9b, 0x9b, 0x9b, 0xff});
-            writeString(binary, bone.icon); 
+            writeString(binary, bone.icon);
+            writeFloat(binary, bone.iconSize);
+            writeFloat(binary, bone.iconRotation);
             writeBoolean(binary, bone.visible); 
         }
     }
@@ -829,7 +814,7 @@ Binary writeBinaryData(SkeletonData& skeletonData) {
     writeVarint(binary, skeletonData.ikConstraints.size(), true);
     for (const IKConstraintData& ik : skeletonData.ikConstraints) {
         writeString(binary, ik.name);
-        writeVarint(binary, ik.order, true);
+        writeByte(binary, 0); // IK constraint type
         writeVarint(binary, ik.bones.size(), true);
         for (const std::string& boneName : ik.bones) {
             int boneIndex = 0; 
@@ -851,177 +836,29 @@ Binary writeBinaryData(SkeletonData& skeletonData) {
         writeVarint(binary, targetIndex, true);
         unsigned char flags = 0; 
         if (ik.skinRequired) flags |= 1;
-        if (ik.bendPositive) flags |= 2;
-        if (ik.compress) flags |= 4;
-        if (ik.stretch) flags |= 8;
-        if (ik.uniform) flags |= 16;
+        if (ik.uniform) flags |= 2;
+        if (!ik.bendPositive) flags |= 4;
+        if (ik.compress) flags |= 8;
+        if (ik.stretch) flags |= 16;
         if (ik.mix != 0.0f) {
             flags |= 32;
             if (ik.mix != 1.0f) flags |= 64;
         }
         if (ik.softness != 0.0f) flags |= 128;
         writeByte(binary, flags);
+        if (ik.uniform) writeByte(binary, 1); // ScaleYMode.Uniform
         if ((flags & 32) != 0 && (flags & 64) != 0) writeFloat(binary, ik.mix);
         if ((flags & 128) != 0) writeFloat(binary, ik.softness);
     }
 
-    /* Transform constraints */
-    writeVarint(binary, skeletonData.transformConstraints.size(), true);
-    for (const TransformConstraintData& transform : skeletonData.transformConstraints) {
-        writeString(binary, transform.name);
-        writeVarint(binary, transform.order, true);
-        writeVarint(binary, transform.bones.size(), true);
-        for (const std::string& boneName : transform.bones) {
-            int boneIndex = 0; 
-            for (size_t i = 0; i < skeletonData.bones.size(); i++) {
-                if (skeletonData.bones[i].name && *skeletonData.bones[i].name == boneName) {
-                    boneIndex = i;
-                    break;
-                }
-            }
-            writeVarint(binary, boneIndex, true);
-        }
-        int targetIndex = 0; 
-        for (size_t i = 0; i < skeletonData.bones.size(); i++) {
-            if (skeletonData.bones[i].name && *skeletonData.bones[i].name == transform.target) {
-                targetIndex = i;
-                break;
-            }
-        }
-        writeVarint(binary, targetIndex, true);
-        unsigned char flags = 0; 
-        if (transform.skinRequired) flags |= 1;
-        if (transform.local) flags |= 2;
-        if (transform.relative) flags |= 4;
-        if (transform.offsetRotation != 0.0f) flags |= 8;
-        if (transform.offsetX != 0.0f) flags |= 16;
-        if (transform.offsetY != 0.0f) flags |= 32;
-        if (transform.offsetScaleX != 0.0f) flags |= 64;
-        if (transform.offsetScaleY != 0.0f) flags |= 128;
-        writeByte(binary, flags);
-        if ((flags & 8) != 0) writeFloat(binary, transform.offsetRotation);
-        if ((flags & 16) != 0) writeFloat(binary, transform.offsetX);
-        if ((flags & 32) != 0) writeFloat(binary, transform.offsetY);
-        if ((flags & 64) != 0) writeFloat(binary, transform.offsetScaleX);
-        if ((flags & 128) != 0) writeFloat(binary, transform.offsetScaleY);
-        flags = 0; 
-        if (transform.offsetShearY != 0.0f) flags |= 1;
-        if (transform.mixRotate != 0.0f) flags |= 2;
-        if (transform.mixX != 0.0f) flags |= 4;
-        if (transform.mixY != 0.0f) flags |= 8;
-        if (transform.mixScaleX != 0.0f) flags |= 16;
-        if (transform.mixScaleY != 0.0f) flags |= 32;
-        if (transform.mixShearY != 0.0f) flags |= 64;
-        writeByte(binary, flags);
-        if ((flags & 1) != 0) writeFloat(binary, transform.offsetShearY);
-        if ((flags & 2) != 0) writeFloat(binary, transform.mixRotate);
-        if ((flags & 4) != 0) writeFloat(binary, transform.mixX);
-        if ((flags & 8) != 0) writeFloat(binary, transform.mixY);
-        if ((flags & 16) != 0) writeFloat(binary, transform.mixScaleX);
-        if ((flags & 32) != 0) writeFloat(binary, transform.mixScaleY);
-        if ((flags & 64) != 0) writeFloat(binary, transform.mixShearY);
-    }
-
-    /* Path constraints */
-    writeVarint(binary, skeletonData.pathConstraints.size(), true);
-    for (const PathConstraintData& path : skeletonData.pathConstraints) {
-        writeString(binary, path.name);
-        writeVarint(binary, path.order, true);
-        writeBoolean(binary, path.skinRequired);
-        writeVarint(binary, path.bones.size(), true);
-        for (const std::string& boneName : path.bones) {
-            int boneIndex = 0; 
-            for (size_t i = 0; i < skeletonData.bones.size(); i++) {
-                if (skeletonData.bones[i].name && *skeletonData.bones[i].name == boneName) {
-                    boneIndex = i;
-                    break;
-                }
-            }
-            writeVarint(binary, boneIndex, true);
-        }
-        int targetIndex = 0; 
-        for (size_t i = 0; i < skeletonData.slots.size(); i++) {
-            if (skeletonData.slots[i].name && *skeletonData.slots[i].name == path.target) {
-                targetIndex = i;
-                break;
-            }
-        }
-        writeVarint(binary, targetIndex, true);
-        unsigned char flags = 0; 
-        flags |= (path.positionMode & 1); 
-        flags |= (path.spacingMode & 3) << 1;
-        flags |= (path.rotateMode & 3) << 3;
-        if (path.offsetRotation != 0.0f) flags |= 128; 
-        writeByte(binary, flags);
-        if ((flags & 128) != 0) writeFloat(binary, path.offsetRotation);
-        writeFloat(binary, path.position);
-        writeFloat(binary, path.spacing);
-        writeFloat(binary, path.mixRotate); 
-        writeFloat(binary, path.mixX);
-        writeFloat(binary, path.mixY);
-    }
-
-    /* Physics constraints */
-    writeVarint(binary, skeletonData.physicsConstraints.size(), true);
-    for (const PhysicsConstraintData& physics : skeletonData.physicsConstraints) {
-        writeString(binary, physics.name);
-        writeVarint(binary, physics.order, true);
-        int boneIndex = 0; 
-        for (size_t i = 0; i < skeletonData.bones.size(); i++) {
-            if (skeletonData.bones[i].name && *skeletonData.bones[i].name == physics.bone) {
-                boneIndex = i;
-                break;
-            }
-        }
-        writeVarint(binary, boneIndex, true);
-        unsigned char flags = 0;
-        if (physics.skinRequired) flags |= 1;
-        if (physics.x != 0.0f) flags |= 2;
-        if (physics.y != 0.0f) flags |= 4;
-        if (physics.rotate != 0.0f) flags |= 8;
-        if (physics.scaleX != 0.0f) flags |= 16;
-        if (physics.shearX != 0.0f) flags |= 32;
-        if (physics.limit != 5000.0f) flags |= 64;
-        if (physics.mass != 1.0f) flags |= 128;
-        writeByte(binary, flags);
-        if ((flags & 2) != 0) writeFloat(binary, physics.x);
-        if ((flags & 4) != 0) writeFloat(binary, physics.y);
-        if ((flags & 8) != 0) writeFloat(binary, physics.rotate);
-        if ((flags & 16) != 0) writeFloat(binary, physics.scaleX);
-        if ((flags & 32) != 0) writeFloat(binary, physics.shearX);
-        if ((flags & 64) != 0) writeFloat(binary, physics.limit);
-        writeByte(binary, (unsigned char)(int)physics.fps); 
-        writeFloat(binary, physics.inertia);
-        writeFloat(binary, physics.strength); 
-        writeFloat(binary, physics.damping);
-        if ((flags & 128) != 0) writeFloat(binary, 1.0f / physics.mass);
-        writeFloat(binary, physics.wind); 
-        writeFloat(binary, physics.gravity);
-        flags = 0; 
-        if (physics.inertiaGlobal) flags |= 1;
-        if (physics.strengthGlobal) flags |= 2;
-        if (physics.dampingGlobal) flags |= 4;
-        if (physics.massGlobal) flags |= 8;
-        if (physics.windGlobal) flags |= 16;
-        if (physics.gravityGlobal) flags |= 32;
-        if (physics.mixGlobal) flags |= 64;
-        if (physics.mix != 1.0f) flags |= 128;
-        writeByte(binary, flags);
-        if ((flags & 128) != 0) writeFloat(binary, physics.mix);
-    }
-
     /* Skins */
+    auto defaultSkin = std::find_if(skeletonData.skins.begin(), skeletonData.skins.end(),
+        [](const Skin& skin) { return skin.name == "default"; });
+    if (defaultSkin == skeletonData.skins.end()) writeVarint(binary, 0, true);
+    else writeSkin(binary, *defaultSkin, skeletonData, true);
+    writeVarint(binary, skeletonData.skins.size() - (defaultSkin != skeletonData.skins.end()), true);
     for (const Skin& skin : skeletonData.skins) {
-        if (skin.name == "default") {
-            writeSkin(binary, skin, skeletonData, true);
-            break;
-        }
-    }
-    writeVarint(binary, skeletonData.skins.size() - 1, true);
-    for (const Skin& skin : skeletonData.skins) {
-        if (skin.name != "default") {
-            writeSkin(binary, skin, skeletonData, false);
-        }
+        if (skin.name != "default") writeSkin(binary, skin, skeletonData, false);
     }
 
     /* Events */
@@ -1042,6 +879,7 @@ Binary writeBinaryData(SkeletonData& skeletonData) {
     writeVarint(binary, skeletonData.animations.size(), true);
     for (const Animation& animation : skeletonData.animations) {
         writeAnimation(binary, animation, skeletonData);
+        if (skeletonData.nonessential) writeColor(binary, animation.color);
     }
 
     return binary;

@@ -315,6 +315,7 @@ struct MeshAttachment {
     float width = 32.0f, height = 32.0f; 
     OptColor color = std::nullopt;
     OptSequence sequence = std::nullopt; 
+    std::vector<int> timelineSlots;
     int hullLength = 0; 
     std::vector<float> uvs; 
     std::vector<unsigned short> triangles; 
@@ -420,7 +421,8 @@ struct BoneData {
     Inherit inherit = Inherit_Normal;
     bool skinRequired = false; 
     OptColor color = std::nullopt; // Color { 0x9b, 0x9b, 0x9b, 0xff };
-    OptStr icon = std::nullopt; 
+    OptStr icon = std::nullopt;
+    float iconSize = 1, iconRotation = 0;
     bool visible = true; 
 }; 
 
@@ -515,6 +517,7 @@ struct Animation {
     std::map<std::string, std::map<std::string, std::map<std::string, MultiTimeline>>> attachments;
     Timeline drawOrder;
     Timeline events;
+    Color color;
 };
 
 struct SkeletonData {
