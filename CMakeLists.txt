@@ -68,6 +68,10 @@ add_executable(SpineSkeletonDataConverter
     "src/SkeletonData42BinaryWriter.cpp"
     "src/SkeletonData42JsonReader.cpp"
     "src/SkeletonData42JsonWriter.cpp"
+    "src/SkeletonData43BinaryReader.cpp"
+    "src/SkeletonData43BinaryWriter.cpp"
+    "src/SkeletonData43JsonReader.cpp"
+    "src/SkeletonData43JsonWriter.cpp"
 )
 
 target_include_directories(SpineSkeletonDataConverter PRIVATE "include")
