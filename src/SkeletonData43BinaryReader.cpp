@@ -1,4 +1,5 @@
 #include "SkeletonData.h"
+#include <stdexcept>
 
 namespace spine43 {
 
@@ -28,8 +29,11 @@ int readVertices(DataInput* input, std::vector<float>& vertices, bool weighted) 
     if (!weighted) {
         readFloatArray(input, vertexCount << 1, vertices);
     } else {
+        int remaining = readVarint(input, true); // Packed bone array length
         for (int i = 0; i < vertexCount; i++) {
             int boneCount = readVarint(input, true); 
+            if (boneCount < 0 || boneCount >= remaining) throw std::runtime_error("Invalid weighted vertex count");
+            remaining -= boneCount + 1;
             vertices.push_back(boneCount);
             for (int ii = 0; ii < boneCount; ii++) {
                 vertices.push_back(readVarint(input, true));
@@ -38,6 +42,7 @@ int readVertices(DataInput* input, std::vector<float>& vertices, bool weighted) 
                 vertices.push_back(readFloat(input));
             }
         }
+        if (remaining != 0) throw std::runtime_error("Invalid packed bone array length");
     }
     return vertexCount; 
 }
@@ -104,15 +109,6 @@ Skin readSkin(DataInput* input, bool defaultSkin, SkeletonData* skeletonData) {
         for (int i = 0, n = readVarint(input, true); i < n; i++) {
             skin.ik.push_back(skeletonData->ikConstraints[readVarint(input, true)].name.value());
         }
-        for (int i = 0, n = readVarint(input, true); i < n; i++) {
-            skin.transform.push_back(skeletonData->transformConstraints[readVarint(input, true)].name.value());
-        }
-        for (int i = 0, n = readVarint(input, true); i < n; i++) {
-            skin.path.push_back(skeletonData->pathConstraints[readVarint(input, true)].name.value());
-        }
-        for (int i = 0, n = readVarint(input, true); i < n; i++) {
-            skin.physics.push_back(skeletonData->physicsConstraints[readVarint(input, true)].name.value());
-        }
         slotCount = readVarint(input, true);
     }
     for (int i = 0; i < slotCount; i++) {
@@ -160,6 +156,8 @@ Skin readSkin(DataInput* input, bool defaultSkin, SkeletonData* skeletonData) {
                     int vertexCount = readVertices(input, mesh.vertices, (flags & 128) != 0);
                     readFloatArray(input, vertexCount << 1, mesh.uvs);
                     readShortArray(input, (vertexCount * 2 - mesh.hullLength - 2) * 3, mesh.triangles);
+                    for (int i = 0, n = readVarint(input, true); i < n; i++)
+                        mesh.timelineSlots.push_back(readVarint(input, true));
                     if (skeletonData->nonessential) {
                         readShortArray(input, readVarint(input, true), mesh.edges);
                         mesh.width = readFloat(input);
@@ -655,6 +653,7 @@ Animation readAnimation(DataInput* input, SkeletonData* skeletonData) {
         }
         animation.physics[physicsName] = physicsTimeline;
     }
+    if (readVarint(input, true) != 0) throw std::runtime_error("Unsupported 4.3 slider timelines");
     for (int i = 0, n = readVarint(input, true); i < n; i++) {
         std::string skinName = skeletonData->skins[readVarint(input, true)].name; 
         for (int ii = 0, nn = readVarint(input, true); ii < nn; ii++) {
@@ -729,6 +728,7 @@ Animation readAnimation(DataInput* input, SkeletonData* skeletonData) {
         }
         animation.drawOrder.push_back(frame);
     }
+    if (readVarint(input, true) != 0) throw std::runtime_error("Unsupported 4.3 draw order folders");
     int eventCount = readVarint(input, true);
     for (int i = 0; i < eventCount; i++) {
         TimelineFrame frame; 
@@ -747,6 +747,7 @@ Animation readAnimation(DataInput* input, SkeletonData* skeletonData) {
         }
         animation.events.push_back(frame);
     }
+    if (skeletonData->nonessential) animation.color = readColor(input);
     return animation; 
 }
 
@@ -771,8 +772,8 @@ SkeletonData readBinaryData(const Binary& binary) {
 
     if (skeletonData.nonessential) {
         skeletonData.fps = readFloat(&input); 
-        skeletonData.imagesPath = readString(&input).value(); 
-        skeletonData.audioPath = readString(&input).value();
+        skeletonData.imagesPath = readString(&input);
+        skeletonData.audioPath = readString(&input);
     }
 
     int numStrings = readVarint(&input, true);
@@ -792,13 +793,15 @@ SkeletonData readBinaryData(const Binary& binary) {
         boneData.scaleY = readFloat(&input);
         boneData.shearX = readFloat(&input);
         boneData.shearY = readFloat(&input);
+        boneData.inherit = static_cast<Inherit>(readByte(&input));
         boneData.length = readFloat(&input);
-        boneData.inherit = static_cast<Inherit>(readVarint(&input, true));
         boneData.skinRequired = readBoolean(&input);
         if (skeletonData.nonessential) {
             Color color = readColor(&input);
             if (color != Color{0x9b, 0x9b, 0x9b, 0xff}) boneData.color = color; 
             boneData.icon = readString(&input);
+            boneData.iconSize = readFloat(&input);
+            boneData.iconRotation = readFloat(&input);
             boneData.visible = readBoolean(&input);
         }
         skeletonData.bones.push_back(boneData);
@@ -830,108 +833,23 @@ SkeletonData readBinaryData(const Binary& binary) {
     for (int i = 0; i < ikConstraintsCount; i++) {
         IKConstraintData ikData; 
         ikData.name = readString(&input);
-        ikData.order = readVarint(&input, true);
+        if (readByte(&input) != 0) throw std::runtime_error("Spine 4.3 binary input currently supports only IK constraints");
+        ikData.order = i;
         int bonesCount = readVarint(&input, true);
         for (int ii = 0; ii < bonesCount; ii++)
             ikData.bones.push_back(skeletonData.bones[readVarint(&input, true)].name.value());
         ikData.target = skeletonData.bones[readVarint(&input, true)].name;
         int flags = readByte(&input);
         ikData.skinRequired = (flags & 1) != 0;
-        ikData.bendPositive = (flags & 2) != 0;
-        ikData.compress = (flags & 4) != 0;
-        ikData.stretch = (flags & 8) != 0;
-        ikData.uniform = (flags & 16) != 0;
+        int scaleY = (flags & 2) ? readByte(&input) : 0;
+        if (scaleY > 1) throw std::runtime_error("Unsupported IK scale Y mode");
+        ikData.uniform = scaleY == 1;
+        ikData.bendPositive = (flags & 4) == 0;
+        ikData.compress = (flags & 8) != 0;
+        ikData.stretch = (flags & 16) != 0;
         ikData.mix = (flags & 32) != 0 ? (flags & 64) != 0 ? readFloat(&input) : 1.0f : 0.0f;
         if ((flags & 128) != 0) ikData.softness = readFloat(&input); 
         skeletonData.ikConstraints.push_back(ikData);
-    }
-
-    /* Transform constraints */
-    int transformConstraintsCount = readVarint(&input, true);
-    for (int i = 0; i < transformConstraintsCount; i++) {
-        TransformConstraintData transformData;
-        transformData.name = readString(&input);
-        transformData.order = readVarint(&input, true);
-        int bonesCount = readVarint(&input, true);
-        for (int ii = 0; ii < bonesCount; ii++)
-            transformData.bones.push_back(skeletonData.bones[readVarint(&input, true)].name.value());
-        transformData.target = skeletonData.bones[readVarint(&input, true)].name;
-        int flags = readByte(&input);
-        transformData.skinRequired = (flags & 1) != 0;
-        transformData.local = (flags & 2) != 0;
-        transformData.relative = (flags & 4) != 0;
-        transformData.offsetRotation = (flags & 8) != 0 ? readFloat(&input) : 0.0f;
-        transformData.offsetX = (flags & 16) != 0 ? readFloat(&input) : 0.0f;
-        transformData.offsetY = (flags & 32) != 0 ? readFloat(&input) : 0.0f;
-        transformData.offsetScaleX = (flags & 64) != 0 ? readFloat(&input) : 0.0f;
-        transformData.offsetScaleY = (flags & 128) != 0 ? readFloat(&input) : 0.0f;
-        flags = readByte(&input);
-        transformData.offsetShearY = (flags & 1) != 0 ? readFloat(&input) : 0.0f;
-        transformData.mixRotate = (flags & 2) != 0 ? readFloat(&input) : 0.0f;
-        transformData.mixX = (flags & 4) != 0 ? readFloat(&input) : 0.0f;
-        transformData.mixY = (flags & 8) != 0 ? readFloat(&input) : 0.0f;
-        transformData.mixScaleX = (flags & 16) != 0 ? readFloat(&input) : 0.0f;
-        transformData.mixScaleY = (flags & 32) != 0 ? readFloat(&input) : 0.0f;
-        transformData.mixShearY = (flags & 64) != 0 ? readFloat(&input) : 0.0f;
-        skeletonData.transformConstraints.push_back(transformData);
-    }
-
-    /* Path constraints */
-    int pathConstraintsCount = readVarint(&input, true);
-    for (int i = 0; i < pathConstraintsCount; i++) {
-        PathConstraintData pathData; 
-        pathData.name = readString(&input);
-        pathData.order = readVarint(&input, true);
-        pathData.skinRequired = readBoolean(&input);
-        int bonesCount = readVarint(&input, true);
-        for (int ii = 0; ii < bonesCount; ii++)
-            pathData.bones.push_back(skeletonData.bones[readVarint(&input, true)].name.value());
-        pathData.target = skeletonData.slots[readVarint(&input, true)].name;
-        int flags = readByte(&input);
-        pathData.positionMode = static_cast<PositionMode>(flags & 1);
-        pathData.spacingMode = static_cast<SpacingMode>((flags >> 1) & 3);
-        pathData.rotateMode = static_cast<RotateMode>((flags >> 3) & 3);
-        if ((flags & 128) != 0) pathData.offsetRotation = readFloat(&input);
-        pathData.position = readFloat(&input);
-        pathData.spacing = readFloat(&input);
-        pathData.mixRotate = readFloat(&input);
-        pathData.mixX = readFloat(&input);
-        pathData.mixY = readFloat(&input);
-        skeletonData.pathConstraints.push_back(pathData);
-    }
-
-    /* Physics constraints */
-    int physicsConstraintsCount = readVarint(&input, true);
-    for (int i = 0; i < physicsConstraintsCount; i++) {
-        PhysicsConstraintData physicsData; 
-        physicsData.name = readString(&input);
-        physicsData.order = readVarint(&input, true);
-        physicsData.bone = skeletonData.bones[readVarint(&input, true)].name;
-        int flags = readByte(&input);
-        physicsData.skinRequired = (flags & 1) != 0;
-        if ((flags & 2) != 0) physicsData.x = readFloat(&input);
-        if ((flags & 4) != 0) physicsData.y = readFloat(&input);
-        if ((flags & 8) != 0) physicsData.rotate = readFloat(&input);
-        if ((flags & 16) != 0) physicsData.scaleX = readFloat(&input);
-        if ((flags & 32) != 0) physicsData.shearX = readFloat(&input);
-        physicsData.limit = (flags & 64) != 0 ? readFloat(&input) : 5000.0f;
-        physicsData.fps = (float) readByte(&input); 
-        physicsData.inertia = readFloat(&input);
-        physicsData.strength = readFloat(&input);
-        physicsData.damping = readFloat(&input);
-        physicsData.mass = (flags & 128) != 0 ? 1.0f / readFloat(&input) : 1.0f;
-        physicsData.wind = readFloat(&input);
-        physicsData.gravity = readFloat(&input);
-        flags = readByte(&input);
-        physicsData.inertiaGlobal = (flags & 1) != 0;
-        physicsData.strengthGlobal = (flags & 2) != 0;
-        physicsData.dampingGlobal = (flags & 4) != 0;
-        physicsData.massGlobal = (flags & 8) != 0;
-        physicsData.windGlobal = (flags & 16) != 0;
-        physicsData.gravityGlobal = (flags & 32) != 0;
-        physicsData.mixGlobal = (flags & 64) != 0;
-        physicsData.mix = (flags & 128) != 0 ? readFloat(&input) : 1.0f;
-        skeletonData.physicsConstraints.push_back(physicsData);
     }
 
     /* Skins */
